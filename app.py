@@ -1,248 +1,325 @@
+import io
 import os
+import pickle
+import tempfile
 import uuid
+import zipfile
+from pathlib import Path
+
 import joblib
 import numpy as np
-import pandas as pd
 import streamlit as st
 import torch
 import torch.nn as nn
 from PIL import Image
-from torchvision import models
-from torchvision.models import EfficientNet_B0_Weights
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
+from torchvision import models, transforms
 
-DATA_DIR = "datos_papas"
-IMG_DIR = os.path.join(DATA_DIR, "imagenes")
-DB_PATH = os.path.join(DATA_DIR, "base_conocimiento.pkl")
-MODEL_PATH = os.path.join(DATA_DIR, "clasificador.joblib")
+st.set_page_config(
+    page_title="Clasificador de Papas Nativas",
+    layout="wide",
+)
 
-os.makedirs(IMG_DIR, exist_ok=True)
+DATA_DIR = Path("datos_papas")
+IMG_DIR = DATA_DIR / "imagenes"
+KB_PATH = DATA_DIR / "base_conocimiento.pkl"
+MODEL_PATH = DATA_DIR / "clasificador.joblib"
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+IMG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @st.cache_resource
 def cargar_extractor():
-    weights = EfficientNet_B0_Weights.DEFAULT
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    weights = models.EfficientNet_B0_Weights.DEFAULT
     modelo = models.efficientnet_b0(weights=weights)
     modelo.classifier = nn.Identity()
     modelo.eval()
-    return modelo, weights.transforms()
+    modelo.to(device)
+    transform = transforms.Compose(
+        [
+            transforms.Resize(256),
+            transforms.CenterCrop(224),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225],
+            ),
+        ]
+    )
+    return modelo, transform, device
 
 
-def obtener_embedding(imagen_pil: Image.Image) -> np.ndarray:
-    modelo, transform = cargar_extractor()
-    tensor = transform(imagen_pil.convert("RGB")).unsqueeze(0)
-    with torch.no_grad():
-        vector = modelo(tensor).squeeze(0).numpy().astype(np.float32)
-    return vector
+def cargar_base():
+    if KB_PATH.exists():
+        with open(KB_PATH, "rb") as f:
+            kb = pickle.load(f)
+        embs = kb.get("embeddings", [])
+        if len(embs) > 0:
+            kb["embeddings"] = np.asarray(embs, dtype=np.float32)
+        else:
+            kb["embeddings"] = np.empty((0, 1280), dtype=np.float32)
+        kb["labels"] = list(kb.get("labels", []))
+        kb["correcciones"] = int(kb.get("correcciones", 0))
+        return kb
+    return {
+        "embeddings": np.empty((0, 1280), dtype=np.float32),
+        "labels": [],
+        "correcciones": 0,
+    }
 
 
-def cargar_db() -> pd.DataFrame:
-    if os.path.exists(DB_PATH):
-        return pd.read_pickle(DB_PATH)
-    return pd.DataFrame(columns=["id", "ruta", "variedad", "embedding", "origen"])
-
-
-def guardar_y_entrenar(df: pd.DataFrame):
-    df.to_pickle(DB_PATH)
-    if len(df["variedad"].unique()) < 2:
-        return None
-
-    X = np.vstack(df["embedding"].values)
-    y = df["variedad"].values
-
-    clf = Pipeline([
-        ("scaler", StandardScaler()),
-        ("lr", LogisticRegression(max_iter=1000, C=1.0))
-    ])
-    clf.fit(X, y)
-    joblib.dump(clf, MODEL_PATH)
-    return clf
+def guardar_base(kb):
+    with open(KB_PATH, "wb") as f:
+        pickle.dump(kb, f)
 
 
 def cargar_clasificador():
-    if os.path.exists(MODEL_PATH):
+    if MODEL_PATH.exists():
         return joblib.load(MODEL_PATH)
     return None
 
 
-def importar_carpetas_iniciales(carpeta_raiz: str, df: pd.DataFrame, max_por_clase: int = 0) -> tuple[pd.DataFrame, int]:
-    modelo, transform = cargar_extractor()
-    extensiones = (".jpg", ".jpeg", ".png", ".webp")
-    rutas_existentes = set(df["ruta"].tolist()) if len(df) else set()
+def entrenar_y_guardar(kb):
+    variedades = set(kb["labels"])
+    if len(variedades) < 2:
+        guardar_base(kb)
+        return None
+    clf = LogisticRegression(max_iter=1000)
+    clf.fit(kb["embeddings"], kb["labels"])
+    joblib.dump(clf, MODEL_PATH)
+    guardar_base(kb)
+    return clf
 
-    tareas = []
-    for raiz, _, archivos in os.walk(carpeta_raiz):
-        imgs = [a for a in sorted(archivos) if a.lower().endswith(extensiones)]
+
+def extraer_embedding_imagen(imagen_pil, extractor, transform, device):
+    tensor = transform(imagen_pil.convert("RGB")).unsqueeze(0).to(device)
+    with torch.no_grad():
+        emb = extractor(tensor).cpu().numpy().flatten().astype(np.float32)
+    return emb
+
+
+def recolectar_imagenes_por_variedad(ruta_raiz: Path, limite_por_variedad: int = 0):
+    pares = []
+    for actual, _, archivos in os.walk(ruta_raiz):
+        ruta_actual = Path(actual)
+        if "__MACOSX" in ruta_actual.parts or ruta_actual.name.startswith("."):
+            continue
+        imgs = [
+            ruta_actual / a
+            for a in sorted(archivos)
+            if not a.startswith(".") and Path(a).suffix.lower() in IMAGE_EXTS
+        ]
         if not imgs:
             continue
-        variedad = os.path.basename(raiz)
-        if max_por_clase > 0:
-            imgs = imgs[:max_por_clase]
-        for archivo in imgs:
-            ruta_img = os.path.join(raiz, archivo)
-            if ruta_img not in rutas_existentes:
-                tareas.append((ruta_img, variedad))
+        variedad = ruta_actual.name
+        if limite_por_variedad > 0:
+            imgs = imgs[:limite_por_variedad]
+        for img_path in imgs:
+            pares.append((img_path, variedad))
+    return pares
 
-    if not tareas:
-        return df, 0
 
-    barra = st.progress(0.0, text=f"Procesando 0 / {len(tareas)} imágenes...")
-    nuevos = []
+def importar_desde_directorio(ruta_raiz: Path, limite_por_variedad: int, kb, extractor, transform, device):
+    pares = recolectar_imagenes_por_variedad(ruta_raiz, limite_por_variedad)
+    if not pares:
+        st.error("No se encontraron carpetas con imágenes válidas (.jpg, .png, .webp).")
+        return kb, cargar_clasificador()
+
+    total = len(pares)
+    barra = st.progress(0, text=f"Procesando 0 / {total} imágenes...")
+    nuevos_embs = []
+    nuevas_etiquetas = []
     batch_size = 32
 
-    for inicio in range(0, len(tareas), batch_size):
-        lote = tareas[inicio:inicio + batch_size]
+    for inicio in range(0, total, batch_size):
+        lote = pares[inicio : inicio + batch_size]
         tensores = []
-        validas = []
-
+        etiquetas_lote = []
         for ruta_img, variedad in lote:
             try:
-                with Image.open(ruta_img) as img:
-                    tensores.append(transform(img.convert("RGB")))
-                    validas.append((ruta_img, variedad))
+                with Image.open(ruta_img) as im:
+                    tensores.append(transform(im.convert("RGB")))
+                    etiquetas_lote.append(variedad)
             except Exception:
                 continue
 
         if tensores:
-            batch_tensor = torch.stack(tensores)
+            batch_tensor = torch.stack(tensores).to(device)
             with torch.no_grad():
-                vectores = modelo(batch_tensor).numpy()
-            for (ruta_img, variedad), emb in zip(validas, vectores):
-                nuevos.append({
-                    "id": str(uuid.uuid4()),
-                    "ruta": ruta_img,
-                    "variedad": variedad,
-                    "embedding": emb.astype(np.float32),
-                    "origen": "dataset_inicial"
-                })
+                embs_lote = extractor(batch_tensor).cpu().numpy().astype(np.float32)
+            nuevos_embs.append(embs_lote)
+            nuevas_etiquetas.extend(etiquetas_lote)
 
-        procesadas = min(inicio + batch_size, len(tareas))
-        barra.progress(procesadas / len(tareas), text=f"Procesando {procesadas} / {len(tareas)} imágenes...")
+        procesadas = min(inicio + batch_size, total)
+        barra.progress(procesadas / total, text=f"Procesando {procesadas} / {total} imágenes...")
 
     barra.empty()
 
-    if nuevos:
-        df = pd.concat([df, pd.DataFrame(nuevos)], ignore_index=True)
-        with st.spinner("Entrenando el clasificador con todas las variedades..."):
-            guardar_y_entrenar(df)
-    return df, len(nuevos)
+    if not nuevos_embs:
+        st.error("No se pudo leer ninguna imagen válida.")
+        return kb, cargar_clasificador()
+
+    matriz_nueva = np.vstack(nuevos_embs)
+    if len(kb["embeddings"]) > 0:
+        kb["embeddings"] = np.vstack([kb["embeddings"], matriz_nueva])
+    else:
+        kb["embeddings"] = matriz_nueva
+    kb["labels"].extend(nuevas_etiquetas)
+
+    clf = entrenar_y_guardar(kb)
+    st.success(
+        f"Importadas {len(nuevas_etiquetas)} imágenes de {len(set(nuevas_etiquetas))} variedades."
+    )
+    return kb, clf
 
 
-st.set_page_config(page_title="Clasificador de Papas con Feedback", layout="wide")
-st.title("Clasificador de Papas Nativas (Human-in-the-Loop)")
-
-df = cargar_db()
+extractor, transform, device = cargar_extractor()
+kb = cargar_base()
 clf = cargar_clasificador()
 
+# --- BARRA LATERAL ---
 with st.sidebar:
     st.header("Estado del modelo")
-    st.metric("Imágenes aprendidas", len(df))
-    st.metric("Variedades registradas", df["variedad"].nunique() if len(df) else 0)
-    correcciones = (df["origen"] == "correccion_humana").sum() if len(df) else 0
-    st.metric("Correcciones humanas", int(correcciones))
+    st.metric("Imágenes aprendidas", len(kb["labels"]))
+    st.metric("Variedades registradas", len(set(kb["labels"])))
+    st.metric("Correcciones humanas", kb["correcciones"])
 
     st.divider()
-    st.subheader("Cargar dataset inicial")
-    ruta_inicial = st.text_input("Ruta de carpetas por variedad", value="papas_nativas")
-    max_por_clase = st.number_input(
+    st.subheader("Cargar dataset (.zip)")
+    st.caption(
+        "Comprime en un .zip la carpeta que contiene tus subcarpetas por variedad y súbelo aquí."
+    )
+    archivo_zip = st.file_uploader(
+        "Archivo .zip de variedades",
+        type=["zip"],
+    )
+    limite = st.number_input(
         "Límite de fotos por variedad (0 = todas)",
         min_value=0,
-        max_value=500,
         value=0,
-        step=5
+        step=5,
+        help="Si tu .zip tiene miles de fotos, prueba con 10 o 20 en la nube para que sea más rápido.",
     )
 
-    if st.button("Importar y entrenar"):
-        if os.path.isdir(ruta_inicial):
-            df, agregadas = importar_carpetas_iniciales(ruta_inicial, df, int(max_por_clase))
-            if agregadas > 0:
-                st.success(f"Se importaron {agregadas} imágenes nuevas. Total: {len(df)}")
-                st.rerun()
+    if st.button("Importar .zip y entrenar", type="primary"):
+        if archivo_zip is None:
+            st.warning("Primero selecciona tu archivo .zip.")
+        else:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    with zipfile.ZipFile(io.BytesIO(archivo_zip.getvalue())) as zf:
+                        zf.extractall(tmpdir)
+                    kb, clf = importar_desde_directorio(
+                        Path(tmpdir), int(limite), kb, extractor, transform, device
+                    )
+                    st.rerun()
+                except zipfile.BadZipFile:
+                    st.error("El archivo subido no es un .zip válido.")
+
+    with st.expander("O importar desde carpeta local (solo en PC)"):
+        ruta_local = st.text_input("Ruta de carpetas por variedad", value="papas_nativas")
+        if st.button("Importar carpeta local"):
+            ruta_path = Path(ruta_local)
+            if not ruta_path.exists():
+                st.error(f"No existe la ruta: {ruta_local}")
             else:
-                st.info("No se encontraron imágenes nuevas en esa ruta (o ya estaban importadas).")
-        else:
-            st.error("La ruta no existe. Verifica que la carpeta esté descomprimida.")
+                kb, clf = importar_desde_directorio(
+                    ruta_path, int(limite), kb, extractor, transform, device
+                )
+                st.rerun()
 
-col1, col2 = st.columns([1, 1])
+# --- PANEL PRINCIPAL ---
+st.title("Clasificador de Variedades de Papas Nativas (Aprendizaje Human-in-the-Loop)")
 
-with col1:
-    archivo = st.file_uploader("Sube una foto de la papa", type=["jpg", "jpeg", "png", "webp"])
-    if archivo:
-        imagen = Image.open(archivo)
-        st.image(imagen, caption="Imagen cargada", use_container_width=True)
+col_izq, col_der = st.columns(2)
 
-with col2:
-    if archivo:
-        embedding = obtener_embedding(imagen)
-        prediccion_top = None
+with col_izq:
+    st.subheader("1. Sube una foto de la papa")
+    foto_subida = st.file_uploader(
+        "Selecciona una imagen",
+        type=["jpg", "jpeg", "png", "webp"],
+    )
+    imagen_actual = None
+    if foto_subida is not None:
+        imagen_actual = Image.open(foto_subida).convert("RGB")
+        st.image(imagen_actual, caption="Imagen cargada")
 
-        if clf is not None:
-            probs = clf.predict_proba([embedding])[0]
+with col_der:
+    st.subheader("2. Predicción y aprendizaje")
+    if imagen_actual is None:
+        st.info("Sube una foto en la izquierda para clasificarla.")
+    else:
+        emb_actual = extraer_embedding_imagen(imagen_actual, extractor, transform, device)
+        variedades_existentes = sorted(set(kb["labels"]))
+        prediccion_top1 = None
+
+        if clf is not None and len(variedades_existentes) >= 2:
+            probs = clf.predict_proba(emb_actual.reshape(1, -1))[0]
             clases = clf.classes_
-            top_idx = np.argsort(probs)[::-1][:3]
-            prediccion_top = clases[top_idx[0]]
+            top_indices = np.argsort(probs)[::-1][:3]
+            prediccion_top1 = str(clases[top_indices[0]])
 
-            st.subheader("Predicción de la IA")
-            for idx in top_idx:
-                st.progress(float(probs[idx]), text=f"**{clases[idx]}** — {probs[idx]*100:.1f}%")
+            st.markdown("**Top 3 predicciones:**")
+            for idx in top_indices:
+                nombre_var = str(clases[idx])
+                confianza = float(probs[idx])
+                st.write(f"**{nombre_var}** — {confianza * 100:.1f}%")
+                st.progress(min(max(confianza, 0.0), 1.0))
         else:
-            st.warning("Aún no hay suficientes clases entrenadas. Importa tus carpetas o etiqueta al menos 2 variedades distintas.")
+            st.warning(
+                "Aún no hay suficientes variedades entrenadas (mínimo 2). "
+                "Sube tu archivo .zip en la barra lateral o registra variedades manualmente abajo."
+            )
 
         st.divider()
-        st.subheader("Retroalimentación humana")
-
-        variedades_existentes = sorted(df["variedad"].unique().tolist()) if len(df) else []
-        opcion_nueva = "+ Agregar nueva variedad..."
-        opciones = variedades_existentes + [opcion_nueva]
-
-        indice_defecto = (
-            variedades_existentes.index(prediccion_top)
-            if prediccion_top in variedades_existentes else 0
+        st.markdown("**Retroalimentación humana:**")
+        opciones = variedades_existentes + ["+ Agregar nueva variedad..."]
+        indice_default = (
+            opciones.index(prediccion_top1)
+            if prediccion_top1 in opciones
+            else 0
+        )
+        seleccion = st.selectbox(
+            "¿Cuál es la variedad real?",
+            options=opciones,
+            index=indice_default,
         )
 
-        seleccion = st.selectbox("¿Cuál es la variedad real?", opciones, index=indice_defecto)
-        variedad_real = seleccion
-        if seleccion == opcion_nueva:
-            variedad_real = st.text_input("Escribe el nombre de la nueva variedad").strip()
+        nueva_variedad = ""
+        if seleccion == "+ Agregar nueva variedad...":
+            nueva_variedad = st.text_input("Escribe el nombre de la nueva variedad").strip()
 
-        c_ok, c_fix = st.columns(2)
-        with c_ok:
-            if prediccion_top and st.button("Confirmar predicción", use_container_width=True):
-                with st.spinner("Actualizando el modelo..."):
-                    img_id = str(uuid.uuid4())
-                    ruta_guardada = os.path.join(IMG_DIR, f"{img_id}.jpg")
-                    imagen.convert("RGB").save(ruta_guardada)
-                    nuevo = pd.DataFrame([{
-                        "id": img_id,
-                        "ruta": ruta_guardada,
-                        "variedad": prediccion_top,
-                        "embedding": embedding,
-                        "origen": "confirmacion_humana"
-                    }])
-                    df = pd.concat([df, nuevo], ignore_index=True)
-                    guardar_y_entrenar(df)
-                st.success(f"Confirmado como '{prediccion_top}'. Modelo actualizado.")
-                st.rerun()
+        c_btn1, c_btn2 = st.columns(2)
+        confirmar = c_btn1.button("Confirmar predicción", disabled=(prediccion_top1 is None))
+        corregir = c_btn2.button("Guardar corrección y aprender", type="primary")
 
-        with c_fix:
-            if st.button("Guardar corrección y aprender", type="primary", use_container_width=True):
-                if not variedad_real:
-                    st.error("Ingresa un nombre de variedad válido.")
+        if confirmar or corregir:
+            if confirmar:
+                etiqueta_final = prediccion_top1
+            elif seleccion == "+ Agregar nueva variedad...":
+                etiqueta_final = nueva_variedad
+            else:
+                etiqueta_final = seleccion
+
+            if not etiqueta_final:
+                st.error("Escribe un nombre válido para la nueva variedad.")
+            else:
+                nombre_seguro = "".join(
+                    c if c.isalnum() or c in ("-", "_") else "_" for c in etiqueta_final
+                )
+                ruta_guardado = IMG_DIR / f"{nombre_seguro}_{uuid.uuid4().hex[:8]}.jpg"
+                imagen_actual.save(ruta_guardado, format="JPEG")
+
+                if len(kb["embeddings"]) > 0:
+                    kb["embeddings"] = np.vstack([kb["embeddings"], emb_actual.reshape(1, -1)])
                 else:
-                    with st.spinner("Aprendiendo corrección..."):
-                        img_id = str(uuid.uuid4())
-                        ruta_guardada = os.path.join(IMG_DIR, f"{img_id}.jpg")
-                        imagen.convert("RGB").save(ruta_guardada)
-                        nuevo = pd.DataFrame([{
-                            "id": img_id,
-                            "ruta": ruta_guardada,
-                            "variedad": variedad_real,
-                            "embedding": embedding,
-                            "origen": "correccion_humana"
-                        }])
-                        df = pd.concat([df, nuevo], ignore_index=True)
-                        guardar_y_entrenar(df)
-                    st.success(f"Corrección guardada como '{variedad_real}'. La IA ya aprendió este ejemplo.")
-                    st.rerun()
+                    kb["embeddings"] = emb_actual.reshape(1, -1)
+                kb["labels"].append(etiqueta_final)
+                kb["correcciones"] += 1
+
+                entrenar_y_guardar(kb)
+                st.success(f"Guardado y aprendido como: {etiqueta_final}")
+                st.rerun()
