@@ -242,4 +242,219 @@ with st.sidebar:
     st.header("⚙️ Configuración")
 
     exigencia = st.slider(
-        "Porcentaje de
+        "Porcentaje de exigencia (%)",
+        min_value=10,
+        max_value=95,
+        value=60,
+        step=5,
+        help="Si la variedad principal no alcanza este porcentaje, el sistema marcará el resultado como dudoso.",
+    )
+
+    st.divider()
+    st.subheader("📦 Base de conocimiento (ZIP)")
+
+    if os.path.exists(ZIP_LOCAL_DEFECTO):
+        if st.button(f"Cargar '{ZIP_LOCAL_DEFECTO}' del repositorio", use_container_width=True):
+            n_ok, n_err = cargar_desde_zip(ZIP_LOCAL_DEFECTO, base, reemplazar=True)
+            st.success(f"Se indexaron {n_ok} imágenes ({n_err} omitidas).")
+            st.rerun()
+
+    zip_subido = st.file_uploader("O sube un archivo ZIP con carpetas por variedad", type=["zip"])
+    reemplazar_zip = st.checkbox("Reemplazar base actual al cargar ZIP", value=False)
+    if zip_subido is not None:
+        if st.button("Procesar ZIP subido", use_container_width=True):
+            n_ok, n_err = cargar_desde_zip(zip_subido, base, reemplazar=reemplazar_zip)
+            st.success(f"Se agregaron {n_ok} imágenes ({n_err} omitidas).")
+            st.rerun()
+
+    st.divider()
+    st.subheader("💾 Respaldo")
+    if os.path.exists(ARCHIVO_BASE):
+        with open(ARCHIVO_BASE, "rb") as f:
+            st.download_button(
+                label="Descargar base_conocimiento.pkl",
+                data=f.read(),
+                file_name=ARCHIVO_BASE,
+                mime="application/octet-stream",
+                use_container_width=True,
+            )
+
+
+# ==========================================
+# INTERFAZ PRINCIPAL E INDICADORES
+# ==========================================
+st.title("🥔 Clasificador y Calificador por Lotes de Papas Nativas")
+st.caption("Sube una o varias fotos de papas para analizarlas automáticamente, revisar el Top-3 y calificar cada resultado.")
+
+col_m1, col_m2, col_m3 = st.columns(3)
+col_m1.metric("Imágenes aprendidas", f"{len(base['etiquetas']):,}")
+col_m2.metric("Variedades registradas", len(variedades_unicas))
+col_m3.metric("Correcciones / Calificaciones", base["correcciones"])
+
+st.divider()
+
+if len(base["etiquetas"]) == 0:
+    st.warning(
+        "La base de conocimiento está vacía. Carga un archivo ZIP desde la barra lateral "
+        "o califica manualmente las imágenes que subas para empezar a entrenar el sistema."
+    )
+
+# ==========================================
+# CARGA MÚLTIPLE DE IMÁGENES PARA CALIFICAR
+# ==========================================
+archivos_subidos = st.file_uploader(
+    "📤 Sube una o varias imágenes de papas para calificar",
+    type=["jpg", "jpeg", "png", "webp"],
+    accept_multiple_files=True,
+)
+
+if archivos_subidos:
+    st.subheader(f"Resultados del lote ({len(archivos_subidos)} imágenes)")
+
+    resumen_lote = []
+    lote_procesado = []
+
+    for idx, archivo in enumerate(archivos_subidos):
+        datos_bytes = archivo.getvalue()
+        id_archivo = f"{archivo.name}_{len(datos_bytes)}"
+        vector = extraer_caracteristicas_bytes(datos_bytes)
+        top3 = predecir_top3(vector, base)
+
+        if top3:
+            mejor_var, mejor_conf = top3[0]
+            estado = "✅ Confiable" if mejor_conf >= exigencia else "⚠️ Revisar"
+        else:
+            mejor_var, mejor_conf = "Sin referencia", 0.0
+            estado = "⚠️ Base vacía"
+
+        calificada = st.session_state["calificadas_sesion"].get(id_archivo)
+
+        resumen_lote.append(
+            {
+                "Archivo": archivo.name,
+                "Predicción principal": mejor_var,
+                "Confianza (%)": mejor_conf,
+                "Estado": estado,
+                "Calificación asignada": calificada if calificada else "Pendiente",
+            }
+        )
+        lote_procesado.append(
+            {
+                "idx": idx,
+                "id": id_archivo,
+                "nombre": archivo.name,
+                "bytes": datos_bytes,
+                "vector": vector,
+                "top3": top3,
+                "estado": estado,
+                "calificada": calificada,
+            }
+        )
+
+    # Tabla resumen del lote y descarga CSV
+    df_resumen = pd.DataFrame(resumen_lote)
+    st.dataframe(df_resumen, use_container_width=True, hide_index=True)
+
+    col_csv, col_aprobar = st.columns([1, 1])
+    with col_csv:
+        st.download_button(
+            label="📥 Descargar resultados en CSV",
+            data=df_resumen.to_csv(index=False).encode("utf-8-sig"),
+            file_name="calificacion_papas.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    with col_aprobar:
+        pendientes_confiables = [
+            item
+            for item in lote_procesado
+            if item["top3"] and item["top3"][0][1] >= exigencia and not item["calificada"]
+        ]
+        if pendientes_confiables:
+            if st.button(
+                f"✅ Aprobar y aprender todas las confiables ({len(pendientes_confiables)})",
+                use_container_width=True,
+            ):
+                for item in pendientes_confiables:
+                    var_ok = item["top3"][0][0]
+                    agregar_muestra(base, item["vector"], var_ok, es_correccion=True, archivo=item["nombre"])
+                    st.session_state["calificadas_sesion"][item["id"]] = var_ok
+                st.success(f"Se aprobaron y guardaron {len(pendientes_confiables)} imágenes en la base.")
+                st.rerun()
+
+    st.divider()
+
+    # Tarjetas individuales para revisar y calificar cada imagen
+    for item in lote_procesado:
+        with st.container(border=True):
+            col_img, col_res, col_cal = st.columns([1, 1.4, 1.3])
+
+            with col_img:
+                st.image(item["bytes"], caption=item["nombre"], use_container_width=True)
+
+            with col_res:
+                st.markdown(f"**Análisis de `{item['nombre']}`**")
+                if item["top3"]:
+                    mejor_var, mejor_conf = item["top3"][0]
+                    if mejor_conf >= exigencia:
+                        st.success(f"Variedad probable: **{mejor_var}** ({mejor_conf:.1f}%)")
+                    else:
+                        st.warning(
+                            f"Confianza baja ({mejor_conf:.1f}% < {exigencia}%). "
+                            f"Sugerencia principal: **{mejor_var}**. Revisa y califica manualmente."
+                        )
+
+                    for puesto, (var, pct) in enumerate(item["top3"], start=1):
+                        st.write(f"**{puesto}. {var}** — {pct:.1f}%")
+                        st.progress(min(max(int(round(pct)), 0), 100))
+                else:
+                    st.info("Aún no hay variedades en la base para comparar esta imagen.")
+
+            with col_cal:
+                st.markdown("**📝 Calificar / Corregir**")
+
+                if item["calificada"]:
+                    st.success(f"Guardada como: **{item['calificada']}**")
+                else:
+                    opciones = []
+                    if item["top3"]:
+                        opciones.extend([var for var, _ in item["top3"]])
+                    for v in variedades_unicas:
+                        if v not in opciones:
+                            opciones.append(v)
+                    opciones.append("➕ Registrar nueva variedad...")
+
+                    seleccion = st.selectbox(
+                        "Selecciona la variedad correcta:",
+                        options=opciones,
+                        key=f"sel_{item['idx']}_{item['id']}",
+                    )
+
+                    nueva_var = ""
+                    if seleccion == "➕ Registrar nueva variedad...":
+                        nueva_var = st.text_input(
+                            "Nombre de la nueva variedad:",
+                            placeholder="Ej. Huayro, Peruanita, Ccompis...",
+                            key=f"nueva_{item['idx']}_{item['id']}",
+                        )
+
+                    if st.button(
+                        "Guardar calificación",
+                        key=f"btn_{item['idx']}_{item['id']}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        etiqueta_final = nueva_var.strip() if seleccion == "➕ Registrar nueva variedad..." else seleccion
+                        if not etiqueta_final:
+                            st.error("Escribe el nombre de la nueva variedad antes de guardar.")
+                        else:
+                            agregar_muestra(
+                                base,
+                                item["vector"],
+                                etiqueta_final,
+                                es_correccion=True,
+                                archivo=item["nombre"],
+                            )
+                            st.session_state["calificadas_sesion"][item["id"]] = etiqueta_final
+                            st.rerun()
