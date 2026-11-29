@@ -92,7 +92,6 @@ def cargar_base() -> dict:
         try:
             with open(ARCHIVO_BASE, "rb") as f:
                 base = pickle.load(f)
-            # Compatibilidad si faltan claves nuevas
             base.setdefault("vectores", np.empty((0, DIM_VECTOR), dtype=np.float32))
             base.setdefault("etiquetas", [])
             base.setdefault("correcciones", 0)
@@ -108,7 +107,14 @@ def guardar_base(base: dict) -> None:
         pickle.dump(base, f)
 
 
-def agregar_muestra(base: dict, vector: np.ndarray, etiqueta: str, es_correccion: bool = False, archivo: str = "") -> None:
+def agregar_muestra(
+    base: dict,
+    vector: np.ndarray,
+    etiqueta: str,
+    es_correccion: bool = False,
+    archivo: str = "",
+    dificultad: float | None = None,
+) -> None:
     etiqueta_limpia = etiqueta.strip()
     if not etiqueta_limpia:
         return
@@ -121,6 +127,7 @@ def agregar_muestra(base: dict, vector: np.ndarray, etiqueta: str, es_correccion
                 "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "archivo": archivo,
                 "variedad_asignada": etiqueta_limpia,
+                "dificultad_pct": dificultad,
             }
         )
     guardar_base(base)
@@ -180,7 +187,7 @@ def cargar_desde_zip(fuente_zip, base: dict, reemplazar: bool = False) -> tuple[
 
 
 # ==========================================
-# CLASIFICACIÓN TOP-3
+# CLASIFICACIÓN TOP-3 Y CÁLCULO DE DIFICULTAD
 # ==========================================
 def predecir_top3(vector: np.ndarray, base: dict, k: int = 15) -> list[tuple[str, float]]:
     """Devuelve las 3 variedades más probables con su porcentaje de confianza (0-100%)."""
@@ -220,6 +227,61 @@ def predecir_top3(vector: np.ndarray, base: dict, k: int = 15) -> list[tuple[str
     ]
     resultados.sort(key=lambda x: x[1], reverse=True)
     return resultados[:3]
+
+
+def calcular_dificultad(top3: list[tuple[str, float]]) -> tuple[float, str, str, str]:
+    """
+    Calcula la dificultad (0-100%) combinando:
+    - Incertidumbre de la predicción principal (65%)
+    - Cercanía/empate entre la 1.ª y 2.ª variedad candidata (35%)
+    """
+    if not top3:
+        return 100.0, "🔴 Alta", "#dc2626", "No existen referencias previas en la base."
+
+    conf1 = top3[0][1]
+    conf2 = top3[1][1] if len(top3) > 1 else 0.0
+    margen = max(0.0, conf1 - conf2)
+
+    incertidumbre = 100.0 - conf1
+    empate = max(0.0, 100.0 - (margen * 1.5))
+
+    dificultad = round(min(100.0, max(0.0, (0.65 * incertidumbre) + (0.35 * empate))), 1)
+
+    if dificultad <= 33.0:
+        nivel = "🟢 Baja"
+        color = "#16a34a"
+        motivo = f"Separación clara frente a la segunda opción (+{margen:.1f}%)."
+    elif dificultad <= 66.0:
+        nivel = "🟡 Media"
+        color = "#d97706"
+        motivo = f"Similitud moderada con otras variedades (margen de {margen:.1f}%)."
+    else:
+        nivel = "🔴 Alta"
+        color = "#dc2626"
+        motivo = f"Alta confusión visual o baja coincidencia (margen de {margen:.1f}%)."
+
+    return dificultad, nivel, color, motivo
+
+
+def mostrar_barra_dificultad(dificultad: float, nivel: str, color: str, motivo: str) -> None:
+    """Renderiza una barra visual de dificultad con color dinámico según el nivel."""
+    ancho = min(max(dificultad, 0.0), 100.0)
+    html = f"""
+    <div style="margin-top: 10px; margin-bottom: 6px; padding: 10px 12px; border-radius: 8px;
+                background-color: rgba(128, 128, 128, 0.08); border: 1px solid rgba(128, 128, 128, 0.2);">
+        <div style="display: flex; justify-content: space-between; font-size: 0.9rem; margin-bottom: 6px;">
+            <span><strong>Dificultad de calificación:</strong> {nivel}</span>
+            <span style="font-weight: 700; color: {color};">{dificultad:.1f}%</span>
+        </div>
+        <div style="width: 100%; height: 12px; background-color: rgba(128, 128, 128, 0.22);
+                    border-radius: 999px; overflow: hidden;">
+            <div style="width: {ancho}%; height: 100%; background-color: {color};
+                        border-radius: 999px; transition: width 0.3s ease;"></div>
+        </div>
+        <div style="font-size: 0.8rem; opacity: 0.8; margin-top: 5px;">{motivo}</div>
+    </div>
+    """
+    st.markdown(html, unsafe_allow_html=True)
 
 
 # ==========================================
@@ -283,8 +345,11 @@ with st.sidebar:
 # ==========================================
 # INTERFAZ PRINCIPAL E INDICADORES
 # ==========================================
-st.title("🥔 Clasificador y Calificador por Lotes de Papas Nativas")
-st.caption("Sube una o varias fotos de papas para analizarlas automáticamente, revisar el Top-3 y calificar cada resultado.")
+st.title("🥔 Clasificador de Papas Nativas")
+st.caption(
+    "Sube una o varias fotos de papas para analizarlas automáticamente, medir su dificultad de "
+    "identificación, revisar el Top-3 y calificar cada resultado."
+)
 
 col_m1, col_m2, col_m3 = st.columns(3)
 col_m1.metric("Imágenes aprendidas", f"{len(base['etiquetas']):,}")
@@ -309,8 +374,6 @@ archivos_subidos = st.file_uploader(
 )
 
 if archivos_subidos:
-    st.subheader(f"Resultados del lote ({len(archivos_subidos)} imágenes)")
-
     resumen_lote = []
     lote_procesado = []
 
@@ -319,6 +382,7 @@ if archivos_subidos:
         id_archivo = f"{archivo.name}_{len(datos_bytes)}"
         vector = extraer_caracteristicas_bytes(datos_bytes)
         top3 = predecir_top3(vector, base)
+        dif_pct, dif_nivel, dif_color, dif_motivo = calcular_dificultad(top3)
 
         if top3:
             mejor_var, mejor_conf = top3[0]
@@ -331,130 +395,4 @@ if archivos_subidos:
 
         resumen_lote.append(
             {
-                "Archivo": archivo.name,
-                "Predicción principal": mejor_var,
-                "Confianza (%)": mejor_conf,
-                "Estado": estado,
-                "Calificación asignada": calificada if calificada else "Pendiente",
-            }
-        )
-        lote_procesado.append(
-            {
-                "idx": idx,
-                "id": id_archivo,
-                "nombre": archivo.name,
-                "bytes": datos_bytes,
-                "vector": vector,
-                "top3": top3,
-                "estado": estado,
-                "calificada": calificada,
-            }
-        )
-
-    # Tabla resumen del lote y descarga CSV
-    df_resumen = pd.DataFrame(resumen_lote)
-    st.dataframe(df_resumen, use_container_width=True, hide_index=True)
-
-    col_csv, col_aprobar = st.columns([1, 1])
-    with col_csv:
-        st.download_button(
-            label="📥 Descargar resultados en CSV",
-            data=df_resumen.to_csv(index=False).encode("utf-8-sig"),
-            file_name="calificacion_papas.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-
-    with col_aprobar:
-        pendientes_confiables = [
-            item
-            for item in lote_procesado
-            if item["top3"] and item["top3"][0][1] >= exigencia and not item["calificada"]
-        ]
-        if pendientes_confiables:
-            if st.button(
-                f"✅ Aprobar y aprender todas las confiables ({len(pendientes_confiables)})",
-                use_container_width=True,
-            ):
-                for item in pendientes_confiables:
-                    var_ok = item["top3"][0][0]
-                    agregar_muestra(base, item["vector"], var_ok, es_correccion=True, archivo=item["nombre"])
-                    st.session_state["calificadas_sesion"][item["id"]] = var_ok
-                st.success(f"Se aprobaron y guardaron {len(pendientes_confiables)} imágenes en la base.")
-                st.rerun()
-
-    st.divider()
-
-    # Tarjetas individuales para revisar y calificar cada imagen
-    for item in lote_procesado:
-        with st.container(border=True):
-            col_img, col_res, col_cal = st.columns([1, 1.4, 1.3])
-
-            with col_img:
-                st.image(item["bytes"], caption=item["nombre"], use_container_width=True)
-
-            with col_res:
-                st.markdown(f"**Análisis de `{item['nombre']}`**")
-                if item["top3"]:
-                    mejor_var, mejor_conf = item["top3"][0]
-                    if mejor_conf >= exigencia:
-                        st.success(f"Variedad probable: **{mejor_var}** ({mejor_conf:.1f}%)")
-                    else:
-                        st.warning(
-                            f"Confianza baja ({mejor_conf:.1f}% < {exigencia}%). "
-                            f"Sugerencia principal: **{mejor_var}**. Revisa y califica manualmente."
-                        )
-
-                    for puesto, (var, pct) in enumerate(item["top3"], start=1):
-                        st.write(f"**{puesto}. {var}** — {pct:.1f}%")
-                        st.progress(min(max(int(round(pct)), 0), 100))
-                else:
-                    st.info("Aún no hay variedades en la base para comparar esta imagen.")
-
-            with col_cal:
-                st.markdown("**📝 Calificar / Corregir**")
-
-                if item["calificada"]:
-                    st.success(f"Guardada como: **{item['calificada']}**")
-                else:
-                    opciones = []
-                    if item["top3"]:
-                        opciones.extend([var for var, _ in item["top3"]])
-                    for v in variedades_unicas:
-                        if v not in opciones:
-                            opciones.append(v)
-                    opciones.append("➕ Registrar nueva variedad...")
-
-                    seleccion = st.selectbox(
-                        "Selecciona la variedad correcta:",
-                        options=opciones,
-                        key=f"sel_{item['idx']}_{item['id']}",
-                    )
-
-                    nueva_var = ""
-                    if seleccion == "➕ Registrar nueva variedad...":
-                        nueva_var = st.text_input(
-                            "Nombre de la nueva variedad:",
-                            placeholder="Ej. Huayro, Peruanita, Ccompis...",
-                            key=f"nueva_{item['idx']}_{item['id']}",
-                        )
-
-                    if st.button(
-                        "Guardar calificación",
-                        key=f"btn_{item['idx']}_{item['id']}",
-                        type="primary",
-                        use_container_width=True,
-                    ):
-                        etiqueta_final = nueva_var.strip() if seleccion == "➕ Registrar nueva variedad..." else seleccion
-                        if not etiqueta_final:
-                            st.error("Escribe el nombre de la nueva variedad antes de guardar.")
-                        else:
-                            agregar_muestra(
-                                base,
-                                item["vector"],
-                                etiqueta_final,
-                                es_correccion=True,
-                                archivo=item["nombre"],
-                            )
-                            st.session_state["calificadas_sesion"][item["id"]] = etiqueta_final
-                            st.rerun()
+                "Archivo": archivo.name
